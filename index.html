@@ -302,21 +302,21 @@
             <span id="diag-status-badge" class="px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded-md bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
               ALL SYSTEMS NORMAL
             </span>
-            <h3 class="text-sm font-bold text-white">System &amp; Communication Errors / Fault Diagnostics</h3>
+            <h3 class="text-sm font-bold text-white">Live Event Notifications &amp; Fault Diagnostics</h3>
           </div>
           <div class="flex items-center gap-2">
             <button onclick="fixAllErrors()"
               class="px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-400 text-xs font-bold transition cursor-pointer">
               Fix All Errors &amp; Restore Normal
             </button>
-            <button onclick="clearDiagnosticsErrors()"
+            <button onclick="clearNotificationsFeed()"
               class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition cursor-pointer">
-              Clear Resolved
+              Clear Feed
             </button>
           </div>
         </div>
 
-        <div id="error-diagnostics-body" class="p-4"></div>
+        <div id="error-diagnostics-body" class="p-4 space-y-2.5"></div>
       </section>
 
       <!-- 3. LIVE CLOUDFLARE HTTP POST CONSOLE & SENSOR TEST BENCH -->
@@ -541,6 +541,7 @@
         armed: true,
         gsmSignal: 'AVAILABLE',
         lastUpdate: formatDateTime(new Date()),
+        hasInitialSync: false,
         sensors: {
           ac: 'ON',
           ac_v: '230.0',
@@ -551,6 +552,7 @@
           fire: 'NORMAL'
         },
         errors: [],
+        notifications: [],
         logs: []
       };
 
@@ -565,6 +567,122 @@
         box.classList.remove('hidden');
         clearTimeout(toastTimer);
         toastTimer = setTimeout(() => box.classList.add('hidden'), 3200);
+      }
+
+      // Add a timestamped sensor event notification (alert or recovery)
+      function pushEventNotification(level, tag, title, detail) {
+        state.notifications.unshift({
+          id: Date.now() + Math.random(),
+          level, // 'ABNORMAL' or 'NORMAL'
+          tag,
+          title,
+          detail,
+          time: formatDateTime(new Date())
+        });
+        if (state.notifications.length > 25) {
+          state.notifications.length = 25;
+        }
+        renderDiagnostics();
+      }
+
+      // Compare previous and next sensor states to emit live notifications
+      function detectSensorTransitions(prevSensors, nextSensors) {
+        if (!prevSensors) return;
+
+        // 1. Main AC Supply transition
+        if (prevSensors.ac !== nextSensors.ac) {
+          if (nextSensors.ac === 'OFF') {
+            pushEventNotification(
+              'ABNORMAL',
+              'AC_POWER_LOSS',
+              'MAIN AC SUPPLY: OFF (0.0 V)',
+              'Mains 230V AC supply disconnected or failed. Shelter switched to 48V DC battery backup.'
+            );
+          } else {
+            pushEventNotification(
+              'NORMAL',
+              'AC_POWER_RESTORED',
+              `MAIN AC SUPPLY: ON (${nextSensors.ac_v} V)`,
+              'Mains 230V / 50Hz AC supply restored and operating normally.'
+            );
+          }
+        }
+
+        // 2. DC Backup Supply transition
+        if (prevSensors.dc !== nextSensors.dc) {
+          if (nextSensors.dc === 'LOW') {
+            pushEventNotification(
+              'ABNORMAL',
+              'DC_BUS_LOW',
+              `DC BACKUP SUPPLY: LOW (${nextSensors.dc_v} V)`,
+              '48V DC rectifier / battery bank voltage dropped below threshold!'
+            );
+          } else {
+            pushEventNotification(
+              'NORMAL',
+              'DC_BUS_NORMAL',
+              `DC BACKUP SUPPLY: ON (${nextSensors.dc_v} V)`,
+              '48V DC bus voltage returned to normal operating range.'
+            );
+          }
+        }
+
+        // 3. Shelter Door transition
+        if (prevSensors.door !== nextSensors.door) {
+          if (nextSensors.door === 'OPEN') {
+            pushEventNotification(
+              'ABNORMAL',
+              'DOOR_OPEN',
+              'SHELTER DOOR: OPEN',
+              'Normally-Closed magnetic reed loop opened! Unauthorized or maintenance entry detected.'
+            );
+          } else {
+            pushEventNotification(
+              'NORMAL',
+              'DOOR_CLOSED',
+              'SHELTER DOOR: CLOSED',
+              'Shelter door closed and magnetic reed loop secured.'
+            );
+          }
+        }
+
+        // 4. PIR Motion transition
+        if (prevSensors.intrusion !== nextSensors.intrusion) {
+          if (nextSensors.intrusion === 'DETECTED') {
+            pushEventNotification(
+              'ABNORMAL',
+              'PIR_MOTION',
+              'PIR MOTION: DETECTED',
+              'HC-SR501 infrared sensor detected human movement inside the shelter!'
+            );
+          } else {
+            pushEventNotification(
+              'NORMAL',
+              'PIR_CLEAR',
+              'PIR MOTION: CLEAR',
+              'No motion detected inside shelter. PIR zone clear.'
+            );
+          }
+        }
+
+        // 5. IR Flame / Fire transition
+        if (prevSensors.fire !== nextSensors.fire) {
+          if (nextSensors.fire === 'DETECTED') {
+            pushEventNotification(
+              'ABNORMAL',
+              'FIRE_ALARM',
+              'CRITICAL FIRE / IR FLAME: DETECTED',
+              'IR flame sensor triggered! Immediate emergency response required.'
+            );
+          } else {
+            pushEventNotification(
+              'NORMAL',
+              'FIRE_CLEAR',
+              'FIRE / IR FLAME: NORMAL',
+              'IR flame spectrum clear. Fire alarm condition cleared.'
+            );
+          }
+        }
       }
 
       // Register or update an active diagnostic error
@@ -595,7 +713,7 @@
         renderDiagnostics();
       }
 
-      // Render System & Communication Errors panel
+      // Render Live Event Notifications & Fault Diagnostics panel
       function renderDiagnostics() {
         const activeErrors = state.errors.filter(e => !e.resolved);
         const pill = document.getElementById('header-error-pill');
@@ -604,33 +722,41 @@
         const badge = document.getElementById('diag-status-badge');
         const body = document.getElementById('error-diagnostics-body');
 
-        if (activeErrors.length === 0) {
+        // Count active sensor abnormalities + active system errors
+        const activeSensorFaults = [];
+        if (state.sensors.ac === 'OFF') activeSensorFaults.push('AC OFF');
+        if (state.sensors.dc === 'LOW') activeSensorFaults.push('DC LOW');
+        if (state.sensors.door === 'OPEN' && state.armed) activeSensorFaults.push('DOOR OPEN');
+        if (state.sensors.intrusion === 'DETECTED' && state.armed) activeSensorFaults.push('PIR MOTION');
+        if (state.sensors.fire === 'DETECTED') activeSensorFaults.push('FIRE');
+
+        const totalAlerts = activeErrors.length + activeSensorFaults.length;
+
+        if (totalAlerts === 0) {
           pill.className = 'flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs font-semibold transition';
           dot.className = 'w-2 h-2 rounded-full bg-emerald-400';
-          txt.textContent = '0 ERRORS';
+          txt.textContent = '0 ALERTS';
 
           badge.className = 'px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded-md bg-emerald-500/15 text-emerald-400 border border-emerald-500/30';
           badge.textContent = 'ALL SYSTEMS NORMAL';
-
-          body.innerHTML = `
-            <div class="flex items-center justify-between gap-3 p-3 rounded-xl bg-emerald-950/20 border border-emerald-500/20 text-xs text-emerald-300">
-              <span>No active communication, Cloudflare KV, or shelter hardware faults detected.</span>
-              <span class="mono text-[11px] text-emerald-400">OK</span>
-            </div>
-          `;
         } else {
           pill.className = 'flex items-center gap-2 px-3 py-1.5 rounded-xl bg-red-500/15 border border-red-500/40 text-red-400 text-xs font-bold transition';
           dot.className = 'w-2 h-2 rounded-full bg-red-400 animate-ping';
-          txt.textContent = `${activeErrors.length} ERROR${activeErrors.length > 1 ? 'S' : ''}`;
+          txt.textContent = `${totalAlerts} ALERT${totalAlerts > 1 ? 'S' : ''}`;
 
           badge.className = 'px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded-md bg-red-500/20 text-red-400 border border-red-500/40';
-          badge.textContent = `${activeErrors.length} ACTIVE FAULT${activeErrors.length > 1 ? 'S' : ''}`;
+          badge.textContent = `${totalAlerts} ACTIVE ALERT${totalAlerts > 1 ? 'S' : ''}`;
+        }
 
-          body.innerHTML = `<div class="space-y-2.5">` + activeErrors.map(err => `
-            <div class="p-3.5 rounded-xl bg-red-950/25 border border-red-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        let htmlParts = [];
+
+        // 1. Render system/API faults first
+        if (activeErrors.length > 0) {
+          htmlParts.push(activeErrors.map(err => `
+            <div class="p-3.5 rounded-xl bg-red-950/35 border border-red-500/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <div class="flex items-center gap-2 flex-wrap">
-                  <span class="px-2 py-0.5 rounded bg-red-500/20 text-red-300 text-[10px] font-bold mono">${err.code}</span>
+                  <span class="px-2 py-0.5 rounded bg-red-500/25 text-red-300 text-[10px] font-bold mono">${err.code}</span>
                   <span class="text-xs font-bold text-white">${err.title}</span>
                   <span class="text-[11px] text-slate-400 mono">${err.time}</span>
                 </div>
@@ -642,8 +768,53 @@
                 Resolve Fault
               </button>
             </div>
-          `).join('') + `</div>`;
+          `).join(''));
         }
+
+        // 2. Render live sensor state change notifications (AC ON/OFF, DC, Door, PIR, Fire)
+        if (state.notifications.length > 0) {
+          htmlParts.push(state.notifications.map(notif => {
+            const isAbnormal = notif.level === 'ABNORMAL';
+            return isAbnormal
+              ? `
+                <div class="p-3.5 rounded-xl bg-red-950/30 border border-red-500/45 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <div class="flex items-center gap-2 flex-wrap">
+                      <span class="w-2 h-2 rounded-full bg-red-400 animate-ping"></span>
+                      <span class="px-2 py-0.5 rounded bg-red-500/20 text-red-300 text-[10px] font-bold mono">${notif.tag}</span>
+                      <span class="text-xs font-extrabold text-red-300">${notif.title}</span>
+                      <span class="text-[11px] text-slate-400 mono">${notif.time}</span>
+                    </div>
+                    <p class="text-xs text-slate-300 mt-1">${notif.detail}</p>
+                  </div>
+                  <span class="px-2.5 py-1 rounded-lg bg-red-500/15 border border-red-500/30 text-[10px] font-bold text-red-300 mono shrink-0">ALERT</span>
+                </div>
+              `
+              : `
+                <div class="p-3.5 rounded-xl bg-emerald-950/25 border border-emerald-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <div class="flex items-center gap-2 flex-wrap">
+                      <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
+                      <span class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold mono">${notif.tag}</span>
+                      <span class="text-xs font-extrabold text-emerald-300">${notif.title}</span>
+                      <span class="text-[11px] text-slate-400 mono">${notif.time}</span>
+                    </div>
+                    <p class="text-xs text-slate-300 mt-1">${notif.detail}</p>
+                  </div>
+                  <span class="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-bold text-emerald-300 mono shrink-0">NORMAL</span>
+                </div>
+              `;
+          }).join(''));
+        } else if (activeErrors.length === 0) {
+          htmlParts.push(`
+            <div class="flex items-center justify-between gap-3 p-3 rounded-xl bg-emerald-950/20 border border-emerald-500/20 text-xs text-emerald-300">
+              <span>No active communication, Cloudflare KV, or shelter hardware faults detected. Toggle any sensor below to see live notifications here.</span>
+              <span class="mono text-[11px] text-emerald-400">OK</span>
+            </div>
+          `);
+        }
+
+        body.innerHTML = htmlParts.join('');
       }
 
       // Resolve a single diagnostic fault by code
@@ -652,11 +823,12 @@
         showToast(`Resolved fault: ${code}`);
       }
 
-      // Clear resolved diagnostic records
-      function clearDiagnosticsErrors() {
+      // Clear resolved errors and notification feed
+      function clearNotificationsFeed() {
         state.errors = state.errors.filter(e => !e.resolved);
+        state.notifications = [];
         renderDiagnostics();
-        showToast('Cleared resolved diagnostics.');
+        showToast('Cleared notification feed.');
       }
 
       // Reset all sensors to normal state and clear errors
@@ -902,15 +1074,24 @@
           dbBadge.textContent = 'Cloudflare KV Live';
 
           if (data.latest) {
+            const nextSensors = {
+              ac: data.latest.ac_status || 'ON',
+              ac_v: data.latest.ac_v || '230.0',
+              dc: data.latest.dc_status || 'ON',
+              dc_v: data.latest.dc_v || '48.0',
+              door: data.latest.door_status || 'CLOSED',
+              intrusion: data.latest.intrusion_status || 'NORMAL',
+              fire: data.latest.fire_status || 'NORMAL'
+            };
+
+            if (state.hasInitialSync) {
+              detectSensorTransitions(state.sensors, nextSensors);
+            }
+
             state.siteId = data.latest.site_id || state.siteId;
             state.lastUpdate = data.latest.created_at || formatDateTime(new Date());
-            state.sensors.ac = data.latest.ac_status || 'ON';
-            state.sensors.ac_v = data.latest.ac_v || '230.0';
-            state.sensors.dc = data.latest.dc_status || 'ON';
-            state.sensors.dc_v = data.latest.dc_v || '48.0';
-            state.sensors.door = data.latest.door_status || 'CLOSED';
-            state.sensors.intrusion = data.latest.intrusion_status || 'NORMAL';
-            state.sensors.fire = data.latest.fire_status || 'NORMAL';
+            state.sensors = nextSensors;
+            state.hasInitialSync = true;
           }
 
           if (Array.isArray(data.history)) {
@@ -966,6 +1147,23 @@
           }
           codeEl.textContent = '200 OK';
           codeEl.className = 'text-[10px] text-emerald-400 mono';
+
+          // Immediately detect transition and update UI for instant feedback
+          const nextSensors = {
+            ac: payload.ac,
+            ac_v: payload.ac_v,
+            dc: payload.dc,
+            dc_v: payload.dc_v,
+            door: payload.door,
+            intrusion: payload.intrusion,
+            fire: payload.fire
+          };
+          detectSensorTransitions(state.sensors, nextSensors);
+          state.sensors = nextSensors;
+          state.lastUpdate = formatDateTime(new Date());
+          state.hasInitialSync = true;
+          updateDashboardUI();
+
           await fetchLiveStatus(false);
           simulateStatusSMS();
           showToast('POST packet saved to Cloudflare KV!');
@@ -1035,7 +1233,7 @@
       // Expose handlers to global scope for inline HTML events
       window.toggleArmState = toggleArmState;
       window.fixSingleError = fixSingleError;
-      window.clearDiagnosticsErrors = clearDiagnosticsErrors;
+      window.clearNotificationsFeed = clearNotificationsFeed;
       window.fixAllErrors = fixAllErrors;
       window.sendPostUpdate = sendPostUpdate;
       window.fetchLiveStatus = fetchLiveStatus;
